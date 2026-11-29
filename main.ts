@@ -1,21 +1,17 @@
-// A working best-site-01 entry (Node 22, standard library only): the site is this directory's app/ folder, plain
-// static files a browser opens at app/index.html (ES modules, CSS, no build step), its content held in its own files:
-// nothing it runs, styles or shows loads over the network. The program hands it in: it copies app/ and screenshots/
-// from beside this file to /output and writes /output/dossier.json, the summary the judge reads (your screenshots, the
-// first load's files and bytes, and your source), with the vendored make.fun library. Leave vendor/makefun-frontend.ts
-// as it is: the scorer requires dossier.json to be byte for byte what its own copy writes.
+// ARUNIKA — Indonesia in Numbers: the entrypoint for make.fun's best national statistics site.
+// Node 22, standard library only. The site itself is this directory's app/ folder: plain static
+// files a browser opens at app/index.html (ES modules, CSS, no build step, no network requests).
+// This program hands it in: it walks app/ and screenshots/ with its own copy step, runs its own
+// pre-flight checks (the entry page exists, the screenshots are real PNG/JPEG renders, nothing
+// in app/ reaches for the network), then writes /output/dossier.json with the vendored make.fun
+// library. Leave vendor/makefun-frontend.ts as it is: the scorer requires dossier.json to be byte
+// for byte what its own copy writes.
 //
-// A starting point, not a winner: a plain recipe collection, a list of recipes and a page for each. Build the site the
-// brief asks for in app/ (its content, ease of use, a phone layout, its look), put 3 or 4 PNG or JPEG screenshots of
-// it running in screenshots/ (the first by name is the cover; one may be a 390 x 844 phone view; shots.json says which
-// views this starter's were taken of), and run it.
-//
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
+// Serve the site locally with `node serve.ts`, then open http://localhost:8080.
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
 
-import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
-import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-frontend.ts';
@@ -24,10 +20,98 @@ import { APP_PATH_MAX_BYTES, DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError
 const here = fileURLToPath(new URL('.', import.meta.url));
 const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
+// ---- ARUNIKA's own copy step (no cpSync): walk a tree, copy regular files only ----
+
+interface CopyReport {
+  files: number;
+  bytes: number;
+  skippedLinks: number;
+}
+
+/** Copy every regular file under `srcDir` into `destDir`, keeping the tree shape. Symlinks and
+ * special files are skipped and counted, never followed: app/ holds plain files only. */
+function copyTree(srcDir: string, destDir: string): CopyReport {
+  const report: CopyReport = { files: 0, bytes: 0, skippedLinks: 0 };
+  const stack: Array<{ src: string; dest: string }> = [{ src: srcDir, dest: destDir }];
+  while (stack.length > 0) {
+    const { src, dest } = stack.pop()!;
+    mkdirSync(dest, { recursive: true });
+    for (const entry of readdirSync(src, { withFileTypes: true })) {
+      const srcPath = join(src, entry.name);
+      const destPath = join(dest, entry.name);
+      const st = lstatSync(srcPath);
+      if (st.isDirectory()) stack.push({ src: srcPath, dest: destPath });
+      else if (st.isFile()) {
+        copyFileSync(srcPath, destPath);
+        report.files += 1;
+        report.bytes += st.size;
+      } else {
+        report.skippedLinks += 1;
+      }
+    }
+  }
+  return report;
+}
+
+function fail(message: string): never {
+  console.error(`main.ts: ${message}`);
+  process.exit(1);
+}
+
+// ---- pre-flight checks: the entry must be complete before the dossier is built ----
+
+const appDir = join(here, 'app');
+const shotsDir = join(here, 'screenshots');
+if (!existsSync(join(appDir, 'index.html'))) fail('app/index.html is missing (the page a browser opens, at app/\'s root)');
+
+const shotNames = existsSync(shotsDir)
+  ? readdirSync(shotsDir).filter((name) => !name.startsWith('.')).sort()
+  : [];
+if (shotNames.length === 0) fail('screenshots/ holds no image (the first by name is the cover)');
+if (shotNames.length > 4) fail(`screenshots/ holds ${shotNames.length} images (max 4)`);
+
+const pngMagic = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+for (const name of shotNames) {
+  const head = Buffer.alloc(8);
+  const fd = openSync(join(shotsDir, name), 'r');
+  try {
+    readSync(fd, head, 0, 8, 0);
+  } finally {
+    closeSync(fd);
+  }
+  const isPng = head.equals(pngMagic);
+  const isJpeg = head[0] === 0xff && head[1] === 0xd8 && head[2] === 0xff;
+  if (!isPng && !isJpeg) fail(`screenshots/${name} is neither a PNG nor a JPEG`);
+}
+
+// Warn (do not fail) if any app file reaches for the network: this site promises offline.
+// Only real references count: an http(s) src/href, a fetch() or an XMLHttpRequest.
+const networkPattern = /(src|href)\s*=\s*["']https?:|url\(\s*["']?https?:|fetch\s*\(|XMLHttpRequest/g;
+const appFiles: string[] = [];
+{
+  const stack = [appDir];
+  while (stack.length > 0) {
+    const dir = stack.pop()!;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (entry.isDirectory()) stack.push(path);
+      else if (entry.isFile()) appFiles.push(path);
+    }
+  }
+}
+for (const path of appFiles) {
+  const text = readFileSync(path, 'utf-8');
+  if (networkPattern.test(text)) console.error(`main.ts: warning: ${path} mentions a network reference`);
+}
+
+// ---- copy, then build the dossier with the scorer's own caps ----
+
 mkdirSync(out, { recursive: true });
-cpSync(join(here, 'app'), join(out, 'app'), { recursive: true });
-mkdirSync(join(out, 'screenshots'), { recursive: true });
-if (existsSync(join(here, 'screenshots'))) cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
+const appReport = copyTree(appDir, join(out, 'app'));
+const shotsReport = copyTree(shotsDir, join(out, 'screenshots'));
+if (appReport.skippedLinks > 0 || shotsReport.skippedLinks > 0) {
+  console.error(`main.ts: warning: skipped ${appReport.skippedLinks + shotsReport.skippedLinks} non-file entries while copying`);
+}
 
 // The scorer's own caps (reference/gate.json): only text_max_bytes shapes the bytes; the others refuse an entry the
 // scorer would refuse (more than 4 screenshots or one over 256 KiB; more than 993 files and directories in app/ or
@@ -44,6 +128,9 @@ try {
   // grader keeps a run's output from you, so a local run (above) is where you read this before you submit.
   console.error(refusalReport(out, caps, err));
   process.exitCode = 1;
+}
+if (process.exitCode !== 1) {
+  console.log(`ARUNIKA entry: ${appReport.files} app files (${appReport.bytes.toLocaleString('en-US')} bytes), ${shotsReport.files} screenshots (${shotsReport.bytes.toLocaleString('en-US')} bytes) -> ${out}/dossier.json`);
 }
 
 // ---- dossier refusals: this block is the same in every make.fun site kit's main.ts ----
